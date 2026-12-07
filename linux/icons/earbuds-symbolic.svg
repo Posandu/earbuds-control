@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- A pair of stem earbuds in the Liberty 4 NC shape: round body, ear tip angled
+       inward, short wide stem. Drawn in white; the bar and GTK recolor it. -->
+  <defs>
+    <mask id="gap">
+      <rect width="24" height="24" fill="#fff"/>
+      <ellipse cx="9.6" cy="6.3" rx="2.6" ry="2.2" transform="rotate(-50 9.6 6.3)" fill="#000"/>
+    </mask>
+    <g id="bud">
+      <path mask="url(#gap)" d="M6.2 4.2c2.5 0 4.3 2 4.3 4.6 0 1.6-.7 2.9-1.7 3.7v6.4a1.8 1.8 0 0 1-3.6 0v-6.1C3.8 12 2.4 10.6 2.4 8.6c0-2.5 1.5-4.4 3.8-4.4z"/>
+      <ellipse cx="9.6" cy="6.3" rx="1.75" ry="1.4" transform="rotate(-50 9.6 6.3)"/>
+    </g>
+  </defs>
+  <g fill="#ffffff">
+    <use href="#bud" transform="rotate(-8 7 12)"/>
+    <use href="#bud" transform="translate(24 0) scale(-1 1) rotate(-8 7 12)"/>
+  </g>
+</svg>

@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""scq-tray - tray icon and popup for Soundcore Liberty 4 NC (A3947).
+
+Shows a StatusNotifierItem while the earbuds are connected and hides it (status
+Passive) while they are not. Left-clicking it opens a layer-shell popup under
+the cursor with battery, sound mode, noise canceling and environment detection.
+
+Usage:
+  scq-tray            run the tray icon (one instance per session)
+  scq-tray --toggle   open or close the popup of the running instance
+"""
+
+import os
+import sys
+
+# gtk4-layer-shell has to be loaded before libwayland-client, which a Python
+# process cannot arrange from inside, so re-exec with it preloaded.
+LAYER_SHELL_LIB = "/usr/lib/libgtk4-layer-shell.so"
+if "libgtk4-layer-shell" not in os.environ.get("LD_PRELOAD", "") and os.path.exists(LAYER_SHELL_LIB):
+    os.environ["LD_PRELOAD"] = f"{LAYER_SHELL_LIB} {os.environ.get('LD_PRELOAD', '')}".strip()
+    os.execv(sys.executable, [sys.executable, os.path.realpath(__file__), *sys.argv[1:]])
+
+import json  # noqa: E402
+import queue  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import traceback  # noqa: E402
+
+import cairo  # noqa: E402
+import dbus  # noqa: E402
+import dbus.mainloop.glib  # noqa: E402
+import dbus.service  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("GLibUnix", "2.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("Rsvg", "2.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Rsvg  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import scqlib  # noqa: E402
+from scqlib import AMBIENT, NC_MODE, TRANSPARENCY, reverse  # noqa: E402
+
+APP_BUS_NAME = "dev.earbudscontrol.Tray"
+APP_PATH = "/dev/earbudscontrol/Tray"
+SNI_PATH = "/StatusNotifierItem"
+SNI_IFACE = "org.kde.StatusNotifierItem"
+WATCHER_NAME = "org.kde.StatusNotifierWatcher"
+COLORS_FILE = os.path.expanduser("~/.local/state/quickshell/user/generated/colors.json")
+REFRESH_SECONDS = 60
+LEVEL_SECONDS = 0.5
+LEVEL_MIN, LEVEL_MAX, LEVEL_LOUD = 30, 100, 85  # meter range and where it turns to a warning, in dB
+POPUP_WIDTH = 340
+SHADOW_MARGIN = 14
+ICON_FONT = "Material Symbols Rounded"
+ICON_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons", "earbuds-symbolic.svg")
+
+
+def log(*parts):
+    print("scq-tray:", *parts, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Earbuds worker: all Bluetooth I/O happens on this thread, never on the main
+# loop, which has to stay free to deliver BlueZ and GATT signals.
+# --------------------------------------------------------------------------
+
+class Worker(threading.Thread):
+    def __init__(self, bus, on_state, on_level):
+        super().__init__(daemon=True)
+        self.bus = bus
+        self.on_state = on_state  # called on the main loop with a state dict, or None
+        self.on_level = on_level  # called on the main loop with the listening level in dB
+        self.metering = False     # poll the listening level (while the popup is open)
+        self.next_level = 0.0
+        self.jobs = queue.Queue()
+        self.buds = None
+        self.state = None
+        self.link_up = False           # BlueZ says Connected (set from the main thread)
+        self.services_resolved = False
+        self.link_up_since = 0.0
+        self.next_connect = 0.0
+        self.connect_failures = 0
+        self.next_refresh = 0.0
+        self.refresh_soon = False
+
+    def submit(self, job):
+        self.jobs.put(job)
+
+    def run(self):
+        while True:
+            # Nothing to do until BlueZ reports the buds; link_changed() wakes us.
+            timeout = 0.2 if (self.buds or self.link_up) else None
+            try:
+                job = self.jobs.get(timeout=timeout)
+            except queue.Empty:
+                job = None
+            try:
+                if job:
+                    job()
+                else:
+                    self._tick()
+            except Exception:  # keep the worker alive whatever happens
+                traceback.print_exc()
+
+    # -- connection --------------------------------------------------------
+
+    def _tick(self):
+        now = time.monotonic()
+        if self.buds and not self.buds.alive:
+            log("control channel closed")
+            self._drop()
+        if not self.buds:
+            ready = self.services_resolved or now - self.link_up_since > 8
+            if self.link_up and ready and now >= self.next_connect:
+                self._connect()
+            return
+        while (frame := self.buds.next_frame(0)) is not None:
+            self._unsolicited(frame)
+        if self.refresh_soon or now >= self.next_refresh:
+            self.refresh_soon = False
+            self._refresh()
+        if self.metering and now >= self.next_level:
+            self.next_level = now + LEVEL_SECONDS
+            try:
+                level = self.buds.request(scqlib.CMD_VOLUME_LEVEL, timeout=0.5, retries=1, on_other=self._unsolicited)[0]
+            except (TimeoutError, scqlib.ScqError):
+                return
+            GLib.idle_add(self.on_level, level)
+
+    def _connect(self):
+        try:
+            self.buds = scqlib.Earbuds(bus=self.bus, own_loop=False)
+            self._refresh()
+            self.connect_failures = 0
+            log(f"connected to {self.buds.name}")
+        except (scqlib.ScqError, TimeoutError, OSError, dbus.DBusException) as err:
+            self.connect_failures += 1
+            delay = min(2 * self.connect_failures, 30)
+            log(f"connect failed ({err}), retrying in {delay}s")
+            self.next_connect = time.monotonic() + delay
+            self._drop()
+
+    def _drop(self):
+        if self.buds:
+            self.buds.close()
+        self.buds = None
+        if self.state is not None:
+            self.state = None
+            GLib.idle_add(self.on_state, None)
+
+    def link_changed(self, connected, services_resolved):
+        """Called from the main thread when BlueZ reports a change."""
+        if connected and not self.link_up:
+            self.link_up_since = time.monotonic()
+            self.next_connect = 0.0
+            self.connect_failures = 0
+        self.link_up = connected
+        self.services_resolved = services_resolved
+        self.submit(self._drop if not connected else (lambda: None))
+
+    # -- state -------------------------------------------------------------
+
+    def _unsolicited(self, frame):
+        # The buds announce mode changes (06 01) and battery changes (01 xx) on
+        # their own; re-read the full state rather than parse every variant.
+        if frame[5] in (0x01, 0x06):
+            self.refresh_soon = True
+
+    def _refresh(self):
+        if not self.buds:
+            return
+        try:
+            body = scqlib.read_state(self.buds, on_other=self._unsolicited)
+        except TimeoutError as err:
+            log(f"state refresh failed: {err}")
+            self.next_refresh = time.monotonic() + 5
+            return
+        self.next_refresh = time.monotonic() + REFRESH_SECONDS
+        self.state = scqlib.parse_state(body)
+        self.state["name"] = self.buds.name
+        GLib.idle_add(self.on_state, dict(self.state))
+
+    def set_modes(self, change):
+        """Queue a sound-mode change; change(raw) edits the 7 mode bytes in place."""
+        def job():
+            if not self.buds or not self.state:
+                return
+            raw = bytearray(self.state["raw_modes"])
+            change(raw)
+            try:
+                self.buds.request(scqlib.CMD_SET_SOUND_MODES, bytes(raw), on_other=self._unsolicited)
+            except (TimeoutError, scqlib.ScqError) as err:
+                log(f"could not set mode: {err}")
+                self._refresh()
+                return
+            self.state.update(raw_modes=bytes(raw), **scqlib.parse_sound_modes(raw))
+            GLib.idle_add(self.on_state, dict(self.state))
+        self.submit(job)
+
+    def proxy_request(self, cmd, body, timeout, retries, reply, error):
+        """Run a raw request for `scq` on this thread; reply/error run on the main loop."""
+        def job():
+            if not self.buds:
+                GLib.idle_add(error, scqlib.ScqError("earbuds not connected"))
+                return
+            try:
+                result = self.buds.request(cmd, body, timeout=timeout, retries=retries, on_other=self._unsolicited)
+            except (TimeoutError, scqlib.ScqError) as err:
+                GLib.idle_add(error, err)
+                return
+            GLib.idle_add(reply, dbus.ByteArray(bytes(result)))
+            if tuple(cmd) == scqlib.CMD_SET_SOUND_MODES:
+                self.refresh_soon = True
+        self.submit(job)
+
+    def shutdown(self):
+        if self.buds:
+            self.buds.close()
+
+
+# --------------------------------------------------------------------------
+# StatusNotifierItem
+# --------------------------------------------------------------------------
+
+def svg_pixmaps(path, sizes=(22, 32, 64)):
+    """Render an SVG as SNI pixmaps (ARGB32, network byte order)."""
+    handle = Rsvg.Handle.new_from_file(path)
+    pixmaps = []
+    for size in sizes:
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        viewport = Rsvg.Rectangle()
+        viewport.x, viewport.y, viewport.width, viewport.height = 0, 0, size, size
+        handle.render_document(cairo.Context(surface), viewport)
+        surface.flush()
+        data = bytes(surface.get_data())
+        out = bytearray(len(data))
+        for i in range(0, len(data), 4):  # cairo stores premultiplied BGRA on little-endian
+            alpha = data[i + 3]
+            if alpha:
+                out[i:i + 4] = bytes((alpha, 255, 255, 255))
+        pixmaps.append(dbus.Struct((dbus.Int32(size), dbus.Int32(size), dbus.ByteArray(bytes(out))), signature="iiay"))
+    return dbus.Array(pixmaps, signature="(iiay)")
+
+
+class StatusNotifierItem(dbus.service.Object):
+    def __init__(self, bus, on_activate):
+        self.bus = bus
+        self.bus_name = dbus.service.BusName(f"org.kde.StatusNotifierItem-{os.getpid()}-1", bus)
+        super().__init__(bus, SNI_PATH)
+        self.on_activate = on_activate
+        self.status = "Passive"
+        self.tooltip = ""
+        self.pixmaps = svg_pixmaps(ICON_FILE)
+        bus.add_signal_receiver(
+            self._watcher_owner_changed, signal_name="NameOwnerChanged",
+            dbus_interface="org.freedesktop.DBus", arg0=WATCHER_NAME,
+        )
+        self.register()
+
+    def register(self):
+        try:
+            watcher = self.bus.get_object(WATCHER_NAME, "/StatusNotifierWatcher")
+            watcher.RegisterStatusNotifierItem(self.bus_name.get_name(), dbus_interface=WATCHER_NAME)
+        except dbus.DBusException as err:
+            log(f"no tray to register with yet ({err.get_dbus_name()}); will retry when one appears")
+
+    def _watcher_owner_changed(self, _name, _old, new):
+        if new:  # the bar (re)started
+            GLib.timeout_add(500, lambda: self.register() and False)
+
+    def update(self, status, tooltip):
+        if status != self.status:
+            self.status = status
+            self.NewStatus(status)
+        if tooltip != self.tooltip:
+            self.tooltip = tooltip
+            self.NewToolTip()
+
+    def _props(self):
+        return {
+            "Category": "Hardware",
+            "Id": "scq-tray",
+            "Title": "Earbuds",
+            "Status": self.status,
+            "WindowId": dbus.UInt32(0),
+            "IconName": "",
+            "IconPixmap": self.pixmaps,
+            "IconThemePath": "",
+            "OverlayIconName": "",
+            "AttentionIconName": "",
+            "ToolTip": dbus.Struct(("", dbus.Array([], signature="(iiay)"), "Earbuds", self.tooltip), signature="sa(iiay)ss"),
+            "ItemIsMenu": False,
+            "Menu": dbus.ObjectPath("/NO_DBUSMENU"),
+        }
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        props = self._props()
+        if interface != SNI_IFACE or prop not in props:
+            raise dbus.exceptions.DBusException(f"no property {prop}", name="org.freedesktop.DBus.Error.UnknownProperty")
+        return props[prop]
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return self._props() if interface == SNI_IFACE else {}
+
+    @dbus.service.method(SNI_IFACE, in_signature="ii")
+    def Activate(self, _x, _y):
+        self.on_activate()
+
+    @dbus.service.method(SNI_IFACE, in_signature="ii")
+    def SecondaryActivate(self, _x, _y):
+        self.on_activate()
+
+    @dbus.service.method(SNI_IFACE, in_signature="ii")
+    def ContextMenu(self, _x, _y):
+        self.on_activate()
+
+    @dbus.service.method(SNI_IFACE, in_signature="is")
+    def Scroll(self, _delta, _orientation):
+        pass
+
+    @dbus.service.signal(SNI_IFACE, signature="s")
+    def NewStatus(self, status):
+        pass
+
+    @dbus.service.signal(SNI_IFACE)
+    def NewToolTip(self):
+        pass
+
+    @dbus.service.signal(SNI_IFACE)
+    def NewIcon(self):
+        pass
+
+
+class AppService(dbus.service.Object):
+    """Lets `scq-tray --toggle` (e.g. from a keybind) reach the running instance."""
+
+    def __init__(self, bus_name, on_toggle, worker):
+        super().__init__(bus_name, APP_PATH)
+        self.on_toggle = on_toggle
+        self.worker = worker
+
+    @dbus.service.method(APP_BUS_NAME)
+    def Toggle(self):
+        self.on_toggle()
+
+    # The earbuds take one control connection at a time, and this app holds it,
+    # so `scq` sends its packets through here while the tray is running.
+    @dbus.service.method(APP_BUS_NAME, in_signature="ayaydi", out_signature="ay",
+                         async_callbacks=("reply", "error"), byte_arrays=True)
+    def Request(self, cmd, body, timeout, retries, reply, error):
+        def fail(err):
+            error(dbus.exceptions.DBusException(str(err), name=f"{APP_BUS_NAME}.Error"))
+        self.worker.proxy_request(tuple(cmd), bytes(body), float(timeout), int(retries), reply, fail)
+
+
+# --------------------------------------------------------------------------
+# Theme: Material You colors that end-4's dots generate from the wallpaper
+# --------------------------------------------------------------------------
+
+FALLBACK_COLORS = {
+    "surface_container_low": "#1d1b1e", "surface_container": "#211f22",
+    "surface_container_high": "#2b292c", "surface_container_highest": "#363437",
+    "on_surface": "#e6e1e4", "on_surface_variant": "#cbc4ce", "outline_variant": "#49454d",
+    "primary": "#d2bfe8", "on_primary": "#372a4b",
+    "secondary_container": "#4b4453", "on_secondary_container": "#e7dcef",
+    "shadow": "#000000", "error": "#ffb4ab",
+}
+
+CSS = """
+window.scq-popup {{ background: transparent; }}
+/* Not fully transparent: GTK attaches no buffer to an empty transparent window, so it would never map. */
+window.scq-catcher {{ background: rgba(0, 0, 0, 0.004); }}
+.scq-card {{
+  background: {surface_container_low};
+  color: {on_surface};
+  border: 1px solid {outline_variant};
+  border-radius: 22px;
+  padding: 16px;
+  box-shadow: 0 4px 14px alpha({shadow}, 0.45);
+  font-family: "{font}";
+  font-size: 14px;
+}}
+.icon {{ font-family: "{icon_font}"; font-size: 20px; font-feature-settings: "liga"; }}
+.device-icon {{ color: {primary}; }}
+.icon.small {{ font-size: 16px; }}
+.title {{ font-size: 16px; font-weight: 600; }}
+.subtitle {{ color: {on_surface_variant}; font-size: 12px; }}
+.section {{ color: {on_surface_variant}; font-size: 12px; font-weight: 600; margin-top: 4px; }}
+.battery {{
+  background: {surface_container_high};
+  border-radius: 14px;
+  padding: 8px 6px;
+}}
+.battery .value {{ font-size: 17px; font-weight: 600; }}
+.battery .bolt {{ color: {primary}; }}
+.segmented {{
+  background: {surface_container_high};
+  border-radius: 16px;
+  padding: 4px;
+}}
+.segmented button {{
+  background: transparent;
+  color: {on_surface_variant};
+  border: none;
+  box-shadow: none;
+  border-radius: 12px;
+  padding: 6px 4px;
+  min-height: 0;
+}}
+.segmented button:hover {{ background: alpha({on_surface}, 0.08); }}
+.segmented button:checked {{ background: {primary}; color: {on_primary}; }}
+.segmented button:checked .icon {{ font-variation-settings: "FILL" 1; }}
+.segmented button .seg-text {{ font-size: 12px; }}
+.row {{
+  background: {surface_container_high};
+  border-radius: 16px;
+  padding: 10px 12px;
+}}
+scale trough {{ background: {surface_container_highest}; border-radius: 6px; min-height: 8px; }}
+scale highlight {{ background: {primary}; border-radius: 6px; }}
+scale slider {{ background: {primary}; border: none; box-shadow: none; min-width: 18px; min-height: 18px; border-radius: 9px; }}
+scale marks mark indicator {{ color: {on_surface_variant}; min-height: 4px; }}
+.meter-value {{ font-weight: 600; font-feature-settings: "tnum"; }}
+levelbar trough {{ background: {surface_container_highest}; border-radius: 4px; min-height: 6px; border: none; padding: 0; }}
+levelbar block.filled {{ background: {primary}; border-radius: 4px; border: none; }}
+levelbar block.empty {{ background: transparent; border: none; }}
+levelbar.loud block.filled {{ background: {error}; }}
+switch {{ background: {surface_container_highest}; border: 1px solid {outline_variant}; border-radius: 14px; }}
+switch:checked {{ background: {primary}; border-color: {primary}; }}
+switch slider {{ background: {on_surface_variant}; border-radius: 10px; box-shadow: none; }}
+switch:checked slider {{ background: {on_primary}; }}
+"""
+
+
+def load_css(provider):
+    colors = dict(FALLBACK_COLORS)
+    try:
+        with open(COLORS_FILE) as f:
+            colors.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    font = "Google Sans Flex"
+    try:
+        with open(os.path.expanduser("~/.config/illogical-impulse/config.json")) as f:
+            font = json.load(f)["appearance"]["fonts"]["main"] or font
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    provider.load_from_string(CSS.format(font=font, icon_font=ICON_FONT, **colors))
+
+
+# --------------------------------------------------------------------------
+# Popup
+# --------------------------------------------------------------------------
+
+def icon_label(name, *classes):
+    label = Gtk.Label(label=name)
+    label.add_css_class("icon")
+    for cls in classes:
+        label.add_css_class(cls)
+    return label
+
+
+def text_label(text, *classes, xalign=0.0):
+    label = Gtk.Label(label=text, xalign=xalign)
+    for cls in classes:
+        label.add_css_class(cls)
+    return label
+
+
+class Segmented(Gtk.Box):
+    """A row of mutually exclusive buttons, each an icon over a label."""
+
+    def __init__(self, options, on_pick):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, homogeneous=True)
+        self.add_css_class("segmented")
+        self.buttons = {}
+        self.updating = False
+        first = None
+        for key, icon, text in options:
+            button = Gtk.ToggleButton()
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            content.append(icon_label(icon))
+            content.append(text_label(text, "seg-text", xalign=0.5))
+            button.set_child(content)
+            if first:
+                button.set_group(first)
+            first = first or button
+            button.connect("toggled", self._toggled, key, on_pick)
+            self.append(button)
+            self.buttons[key] = button
+
+    def _toggled(self, button, key, on_pick):
+        if button.get_active() and not self.updating:
+            on_pick(key)
+
+    def select(self, key):
+        self.updating = True
+        if key in self.buttons:
+            self.buttons[key].set_active(True)
+        self.updating = False
+
+
+class Popup:
+    def __init__(self, app):
+        self.app = app
+        self.updating = False
+        self.level_timer = 0
+
+        # Full-screen transparent surface under the card: a click anywhere else closes the popup.
+        self.catcher = Gtk.Window()
+        self.catcher.add_css_class("scq-catcher")
+        LayerShell.init_for_window(self.catcher)
+        LayerShell.set_namespace(self.catcher, "scq-catcher")
+        LayerShell.set_layer(self.catcher, LayerShell.Layer.OVERLAY)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(self.catcher, edge, True)
+        LayerShell.set_exclusive_zone(self.catcher, -1)
+        click = Gtk.GestureClick(button=0)
+        click.connect("pressed", lambda *_: self.app.close_popup())
+        self.catcher.add_controller(click)
+
+        self.window = Gtk.Window()
+        self.window.add_css_class("scq-popup")
+        self.window.set_default_size(POPUP_WIDTH + 2 * SHADOW_MARGIN, -1)
+        LayerShell.init_for_window(self.window)
+        LayerShell.set_namespace(self.window, "scq-popup")
+        LayerShell.set_layer(self.window, LayerShell.Layer.OVERLAY)
+        LayerShell.set_anchor(self.window, LayerShell.Edge.TOP, True)
+        LayerShell.set_anchor(self.window, LayerShell.Edge.LEFT, True)
+        LayerShell.set_keyboard_mode(self.window, LayerShell.KeyboardMode.EXCLUSIVE)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._key)
+        self.window.add_controller(keys)
+
+        self._build()
+        self._place()
+
+    def _key(self, _ctrl, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.app.close_popup()
+            return True
+        return False
+
+    def _place(self):
+        """Put the card under the cursor (which is on the tray icon) on its monitor."""
+        try:
+            cursor = json.loads(subprocess.run(["hyprctl", "-j", "cursorpos"], capture_output=True, timeout=2).stdout)
+            monitors = json.loads(subprocess.run(["hyprctl", "-j", "monitors"], capture_output=True, timeout=2).stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return
+        width = POPUP_WIDTH + 2 * SHADOW_MARGIN
+        for mon in monitors:
+            scale = mon.get("scale", 1) or 1
+            mon_w, mon_h = mon["width"] / scale, mon["height"] / scale
+            if mon.get("transform", 0) % 2:
+                mon_w, mon_h = mon_h, mon_w
+            if mon["x"] <= cursor["x"] < mon["x"] + mon_w and mon["y"] <= cursor["y"] < mon["y"] + mon_h:
+                break
+        else:
+            return
+        gdk_monitors = Gdk.Display.get_default().get_monitors()
+        for i in range(gdk_monitors.get_n_items()):
+            gdk_mon = gdk_monitors.get_item(i)
+            if gdk_mon.get_connector() == mon["name"]:
+                LayerShell.set_monitor(self.window, gdk_mon)
+                LayerShell.set_monitor(self.catcher, gdk_mon)
+        left = cursor["x"] - mon["x"] - width / 2
+        left = max(0, min(left, mon_w - width))
+        LayerShell.set_margin(self.window, LayerShell.Edge.LEFT, int(left))
+
+    def _build(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(outer, f"set_margin_{side}")(SHADOW_MARGIN)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.add_css_class("scq-card")
+        self.card = card
+        outer.append(card)
+        add = card.append
+        self.window.set_child(outer)
+
+        # Header
+        header = Gtk.Box(spacing=12)
+        device_icon = Gtk.Image.new_from_gicon(Gio.FileIcon.new(Gio.File.new_for_path(ICON_FILE)))
+        device_icon.set_pixel_size(34)
+        device_icon.add_css_class("device-icon")
+        header.append(device_icon)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        self.title = text_label("Earbuds", "title")
+        self.subtitle = text_label("", "subtitle")
+        titles.append(self.title)
+        titles.append(self.subtitle)
+        header.append(titles)
+        add(header)
+
+        # Battery
+        batteries = Gtk.Box(spacing=8, homogeneous=True)
+        self.battery = {}
+        for key, name in (("left", "Left"), ("right", "Right"), ("case", "Case")):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            box.add_css_class("battery")
+            top = Gtk.Box(spacing=2, halign=Gtk.Align.CENTER)
+            value = text_label("–", "value", xalign=0.5)
+            bolt = icon_label("bolt", "small", "bolt")
+            top.append(value)
+            top.append(bolt)
+            box.append(top)
+            box.append(text_label(name, "subtitle", xalign=0.5))
+            batteries.append(box)
+            self.battery[key] = (value, bolt)
+        add(batteries)
+
+        # Sound mode
+        add(text_label("Sound mode", "section"))
+        self.ambient = Segmented([
+            ("noise-canceling", "noise_control_on", "Noise cancel"),
+            ("transparency", "hearing", "Transparency"),
+            ("normal", "noise_control_off", "Normal"),
+        ], self._pick_ambient)
+        add(self.ambient)
+
+        # Noise canceling details
+        self.nc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.nc_box.append(text_label("Noise canceling", "section"))
+        self.nc_mode = Segmented([
+            ("adaptive", "auto_awesome", "Adaptive"),
+            ("manual", "tune", "Manual"),
+            ("transportation", "directions_car", "Transport"),
+        ], self._pick_nc_mode)
+        self.nc_box.append(self.nc_mode)
+        self.level_row = Gtk.Box(spacing=10)
+        self.level_row.add_css_class("row")
+        self.level_row.append(text_label("Strength"))
+        self.level = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1, 5, 1)
+        self.level.set_hexpand(True)
+        self.level.set_draw_value(False)
+        self.level.set_round_digits(0)
+        for mark in range(1, 6):
+            self.level.add_mark(mark, Gtk.PositionType.BOTTOM, None)
+        self.level.connect("value-changed", self._level_changed)
+        self.level_row.append(self.level)
+        self.nc_box.append(self.level_row)
+        add(self.nc_box)
+
+        # Transparency details
+        self.tr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.tr_box.append(text_label("Transparency", "section"))
+        self.tr_mode = Segmented([
+            ("full", "hearing", "Full"),
+            ("vocal", "record_voice_over", "Vocal"),
+        ], self._pick_transparency)
+        self.tr_box.append(self.tr_mode)
+        add(self.tr_box)
+
+        # Environment detection
+        env_row = Gtk.Box(spacing=10)
+        env_row.add_css_class("row")
+        env_row.append(icon_label("graphic_eq"))
+        env_label = text_label("Environment detection")
+        env_label.set_hexpand(True)
+        env_row.append(env_label)
+        self.envdetect = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.envdetect.connect("notify::active", self._envdetect_changed)
+        env_row.append(self.envdetect)
+        add(env_row)
+
+        # Listening level
+        meter = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        meter.add_css_class("row")
+        top = Gtk.Box(spacing=10)
+        top.append(icon_label("volume_up"))
+        meter_label = text_label("Listening level")
+        meter_label.set_hexpand(True)
+        top.append(meter_label)
+        self.level_value = text_label("– dB", "meter-value", xalign=1.0)
+        top.append(self.level_value)
+        meter.append(top)
+        self.level_bar = Gtk.LevelBar(min_value=LEVEL_MIN, max_value=LEVEL_MAX, value=LEVEL_MIN)
+        for name in ("low", "high", "full"):
+            self.level_bar.remove_offset_value(name)
+        meter.append(self.level_bar)
+        add(meter)
+
+    def show(self):
+        self.catcher.present()
+        self.window.present()
+
+    def destroy(self):
+        if self.level_timer:
+            GLib.source_remove(self.level_timer)
+        self.window.destroy()
+        self.catcher.destroy()
+
+    def update_level(self, level):
+        if level:
+            self.level_value.set_text(f"{level} dB")
+            self.level_bar.set_value(max(LEVEL_MIN, min(LEVEL_MAX, level)))
+        else:  # 0 means nothing is playing
+            self.level_value.set_text("– dB")
+            self.level_bar.set_value(LEVEL_MIN)
+        if level >= LEVEL_LOUD:
+            self.level_bar.add_css_class("loud")
+        else:
+            self.level_bar.remove_css_class("loud")
+
+    def update(self, state):
+        self.updating = True
+        self.title.set_text(state.get("name") or "Earbuds")
+        self.subtitle.set_text(f"Connected · firmware {state['firmware_left']}")
+        for key in ("left", "right", "case"):
+            value, bolt = self.battery[key]
+            percent = scqlib.battery_percent(state[key])
+            value.set_text("–" if percent is None else f"{percent}%")
+            bolt.set_visible(bool(state.get(f"{key}_charging")))
+        self.ambient.select(state["ambient"])
+        self.nc_box.set_visible(state["ambient"] == "noise-canceling")
+        self.tr_box.set_visible(state["ambient"] == "transparency")
+        self.nc_mode.select(state["nc_mode"])
+        self.level_row.set_visible(state["nc_mode"] == "manual")
+        if not self.level_timer:
+            self.level.set_value(max(1, min(5, state["manual_level"])))
+        self.tr_mode.select(state["transparency"])
+        self.envdetect.set_active(state["environment_detection"])
+        self.updating = False
+
+    # -- user actions ------------------------------------------------------
+
+    def _pick_ambient(self, mode):
+        def change(raw):
+            raw[0] = reverse(AMBIENT, mode)
+        self.app.worker.set_modes(change)
+
+    def _pick_nc_mode(self, mode):
+        def change(raw):
+            raw[0] = reverse(AMBIENT, "noise-canceling")
+            raw[3] = reverse(NC_MODE, mode)
+        self.app.worker.set_modes(change)
+
+    def _pick_transparency(self, mode):
+        def change(raw):
+            raw[0] = reverse(AMBIENT, "transparency")
+            raw[2] = reverse(TRANSPARENCY, mode)
+        self.app.worker.set_modes(change)
+
+    def _level_changed(self, scale):
+        if self.updating:
+            return
+        # Wait for the slider to settle instead of sending every step of a drag.
+        if self.level_timer:
+            GLib.source_remove(self.level_timer)
+        self.level_timer = GLib.timeout_add(250, self._send_level)
+
+    def _send_level(self):
+        self.level_timer = 0
+        level = int(round(self.level.get_value()))
+
+        def change(raw):
+            raw[0] = reverse(AMBIENT, "noise-canceling")
+            raw[3] = reverse(NC_MODE, "manual")
+            raw[1] = (level << 4) | (raw[1] & 0x0F)
+        self.app.worker.set_modes(change)
+        return False
+
+    def _envdetect_changed(self, switch, _param):
+        if self.updating:
+            return
+        on = switch.get_active()
+
+        def change(raw):
+            raw[5] = 1 if on else 0
+        self.app.worker.set_modes(change)
+
+
+# --------------------------------------------------------------------------
+# App
+# --------------------------------------------------------------------------
+
+class App:
+    def __init__(self):
+        dbus.mainloop.glib.threads_init()
+        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+        Gtk.init()
+        self.loop = GLib.MainLoop()
+        self.session = dbus.SessionBus()
+        self.system = dbus.SystemBus()
+
+        if self.session.request_name(APP_BUS_NAME, dbus.bus.NAME_FLAG_DO_NOT_QUEUE) != dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER:
+            sys.exit("scq-tray: already running (use --toggle to open its popup)")
+        self.app_bus_name = dbus.service.BusName(APP_BUS_NAME, self.session)
+
+        self.css = Gtk.CssProvider()
+        load_css(self.css)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.colors_monitor = Gio.File.new_for_path(COLORS_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.colors_monitor.connect("changed", lambda *_: load_css(self.css))
+
+        self.state = None
+        self.popup = None
+        self.sni = StatusNotifierItem(self.session, self.toggle_popup)
+        self.worker = Worker(self.system, self.on_state, self.on_level)
+        self.worker.start()
+        self.service = AppService(self.app_bus_name, self.toggle_popup, self.worker)
+
+        self.device_path = None
+        self.system.add_signal_receiver(
+            self._bluez_changed, signal_name="PropertiesChanged", dbus_interface="org.freedesktop.DBus.Properties",
+            bus_name="org.bluez", arg0="org.bluez.Device1", path_keyword="path",
+        )
+        self._check_bluez()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self.quit)
+
+    def _check_bluez(self):
+        try:
+            found = scqlib.find_device(self.system, connected_only=False)
+        except dbus.DBusException as err:
+            log(f"BlueZ not reachable: {err}")
+            return
+        if not found:
+            log("no paired Liberty 4 NC yet; waiting")
+            return
+        self.device_path = found[0]
+        props = dbus.Interface(self.system.get_object("org.bluez", self.device_path), "org.freedesktop.DBus.Properties")
+        device = props.GetAll("org.bluez.Device1")
+        self.worker.link_changed(bool(device.get("Connected")), bool(device.get("ServicesResolved")))
+
+    def _bluez_changed(self, _iface, changed, _invalidated, path=None):
+        if self.device_path is None:
+            self._check_bluez()
+            return
+        if path != self.device_path or not ({"Connected", "ServicesResolved"} & set(changed)):
+            return
+        self._check_bluez()
+
+    def on_state(self, state):
+        self.state = state
+        if state is None:
+            self.sni.update("Passive", "")
+            self.close_popup()
+            return False
+        parts = []
+        for key, name in (("left", "L"), ("right", "R"), ("case", "Case")):
+            percent = scqlib.battery_percent(state[key])
+            if percent is not None:
+                parts.append(f"{name} {percent}%")
+        mode = {"noise-canceling": "Noise canceling", "transparency": "Transparency", "normal": "Normal"}.get(state["ambient"], "")
+        self.sni.update("Active", " · ".join(parts) + (f"\n{mode}" if mode else ""))
+        if self.popup:
+            self.popup.update(state)
+        return False
+
+    def on_level(self, level):
+        if self.popup:
+            self.popup.update_level(level)
+        return False
+
+    def toggle_popup(self):
+        if self.popup:
+            self.close_popup()
+        elif self.state:
+            self.popup = Popup(self)
+            self.popup.update(self.state)
+            self.popup.show()
+            self.worker.next_level = 0.0
+            self.worker.metering = True
+
+    def close_popup(self):
+        self.worker.metering = False
+        if self.popup:
+            self.popup.destroy()
+            self.popup = None
+
+    def quit(self):
+        self.close_popup()
+        self.worker.shutdown()
+        self.loop.quit()
+        return False
+
+    def run(self):
+        self.loop.run()
+
+
+def main():
+    if "--toggle" in sys.argv[1:]:
+        try:
+            bus = dbus.SessionBus()
+            bus.get_object(APP_BUS_NAME, APP_PATH).Toggle(dbus_interface=APP_BUS_NAME)
+        except dbus.DBusException:
+            sys.exit("scq-tray: not running")
+        return
+    if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+        print(__doc__.strip())
+        return
+    App().run()
+
+
+if __name__ == "__main__":
+    main()
